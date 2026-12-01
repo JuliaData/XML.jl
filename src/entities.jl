@@ -162,7 +162,8 @@ end
 _StrictRecord() = _StrictRecord(false, Dict{String, Int}(), Set{String}(), Set{String}(),
                                 Tuple{String, String, String, Int}[])
 
-mutable struct _SubsetReader
+# What the reading of a DOCTYPE's declarations records, and where it stands.
+mutable struct _DoctypeRecord
     const entities::Dict{String, String}     # general entities: name => replacement text
     const parameters::Dict{String, String}   # internal parameter entities: name => replacement text
     const attributes::Dict{String, Vector{_DeclaredAttr}}   # element => its attributes, in order
@@ -173,9 +174,9 @@ mutable struct _SubsetReader
     const strict::Union{Nothing, _StrictRecord}   # filled only when `:strict` reads the subset
 end
 
-function _subset_declarations(body::AbstractString, standalone::Bool = false,
-                              strict::Union{Nothing, _StrictRecord} = nothing,
-                              budget::_Budget = _Budget(ncodeunits(body)))
+function _doctype_record(body::AbstractString, standalone::Bool = false,
+                         strict::Union{Nothing, _StrictRecord} = nothing,
+                         budget::_Budget = _Budget(ncodeunits(body)))
     findfirst('[', body) === nothing && return nothing
     # §2.11 normalizes the internal subset with the rest of the document, before parsing:
     # the literal texts of its declarations have their line ends normalized, and only a
@@ -183,16 +184,16 @@ function _subset_declarations(body::AbstractString, standalone::Bool = false,
     s = _findbyte(body, UInt8('\r'), 1) === nothing ? String(body) :
         _rewrite_content_eol(body)
     lb = findfirst('[', s)
-    r = _SubsetReader(Dict{String, String}(), Dict{String, String}(),
-                      Dict{String, Vector{_DeclaredAttr}}(), standalone, String[], budget, false,
-                      strict)
-    _read_subset!(r, s, nextind(s, lb), true)
+    r = _DoctypeRecord(Dict{String, String}(), Dict{String, String}(),
+                       Dict{String, Vector{_DeclaredAttr}}(), standalone, String[], budget,
+                       false, strict)
+    _read_doctype_declarations!(r, s, nextind(s, lb), true)
     r
 end
 
 # The first declaration of an attribute binds, type and default together, even when it supplies
 # nothing (§3.3).
-function _declare_attributes!(r::_SubsetReader, element::String, defs::Vector{_AttDef})
+function _declare_attributes!(r::_DoctypeRecord, element::String, defs::Vector{_AttDef})
     declared = get!(() -> _DeclaredAttr[], r.attributes, element)
     for d in defs
         any(a -> a.name == d.name, declared) && continue
@@ -219,15 +220,16 @@ function _supplied_text(literal::String, entities::Dict{String, String}, tokeniz
     String(take!(io))
 end
 
-# Reads `s` from `pos`: the internal subset itself, up to its `]`, or the replacement text of a
-# parameter entity, to its end.
-function _read_subset!(r::_SubsetReader, s::String, pos::Int, subset::Bool)
+# Reads the declarations of `s` from `pos`: those of the internal subset itself, up to its
+# `]` (`until_bracket`), or those of the replacement text of a parameter entity, to its end.
+function _read_doctype_declarations!(r::_DoctypeRecord, s::String, pos::Int,
+                                     until_bracket::Bool)
     n = ncodeunits(s)
     while pos <= n && !r.cut
         pos = _dtd_skip_ws(s, pos)
         pos > n && break
         c = s[pos]
-        if c == ']' && subset
+        if c == ']' && until_bracket
             break
         elseif c == '%'
             name, np = _dtd_read_name(s, nextind(s, pos))
@@ -244,7 +246,7 @@ function _read_subset!(r::_SubsetReader, s::String, pos::Int, subset::Bool)
                     error("entity expansion exceeded $(_MAX_ENTITY_DEPTH) levels of nesting")
                 _charge!(r.budget, ncodeunits(text))
                 push!(r.including, name)
-                _read_subset!(r, text, 1, false)
+                _read_doctype_declarations!(r, text, 1, false)
                 pop!(r.including)
             end
         elseif c == '<' && startswith(SubString(s, pos), "<!--")
@@ -385,7 +387,7 @@ function _declarations(xml::AbstractString)
     body = _doctype_body(xml)
     body === nothing && return nothing
     budget = _Budget(ncodeunits(xml))
-    r = _subset_declarations(body, _declares_standalone(xml), nothing, budget)
+    r = _doctype_record(body, _declares_standalone(xml), nothing, budget)
     r === nothing && return nothing
     ents = isempty(r.entities) ? nothing :
            InternalEntities(r.entities, _check_and_scan(r.entities), budget)
@@ -1176,7 +1178,7 @@ function _strict_context(xml::AbstractString)
     _check_pe_refs_in_markup(body)
     standalone = _declares_standalone(xml)
     rec = _StrictRecord()
-    r = _subset_declarations(body, standalone, rec, _Budget(ncodeunits(xml)))
+    r = _doctype_record(body, standalone, rec, _Budget(ncodeunits(xml)))
     names = standalone || (!_names_external_subset(body) && !rec.pe_refs)
     r === nothing || _check_defaults(rec, r.entities, names, r.budget)
     _StrictContext(names, isempty(rec.external) ? nothing : rec.external,
@@ -1212,7 +1214,7 @@ end
 function _check_pe_refs_in_markup(body::AbstractString)
     s = String(body)
     n = ncodeunits(s)
-    pos = _subset_open(s)
+    pos = _doctype_declarations_start(s)
     while pos <= n
         if s[pos] == ']'
             return
@@ -1234,7 +1236,7 @@ end
 
 # The position after the `[` that opens the internal subset, read past the literals of the
 # DOCTYPE's head; past the end when it has none.
-function _subset_open(s::String)
+function _doctype_declarations_start(s::String)
     n = ncodeunits(s)
     pos = 1
     while pos <= n
